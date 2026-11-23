@@ -1,7 +1,7 @@
 {
   "name": "shipwright",
-  "version": "4.1.0",
-  "description": "Ship a goal (an issue and its sub-issues) as one PR on one branch: intake asks which models and effort to use and whether you will be away, then the orchestrator drives implementer sub-agents in waves in their own worktrees: contract tests first, every claim checked, lanes merged as they're ready, reviews per wave, a final gate and a whole-diff review. You get the PR, tracker updates and a final report. A built-in watchdog and lane ledger end the run as DONE, PARTIAL or BLOCKED instead of looping, and refuse DONE while a planned lane is not merged.",
+  "version": "4.2.0",
+  "description": "Ship a goal (an issue and its sub-issues) as one PR on one branch: intake asks which models and effort to use and whether you will be away, then the orchestrator drives implementer sub-agents in waves in their own worktrees: contract tests first, every claim checked, lanes merged as they're ready, reviews per wave, a final gate and a whole-diff review. You get the PR, tracker updates and a final report. A built-in watchdog and lane ledger end the run as DONE, PARTIAL or BLOCKED instead of looping, and refuse DONE unless every planned lane is merged on the branch and every final-gate check, run by the mod itself, passed on the current head.",
   "author": { "name": "WaniiDev" },
   "license": "MIT",
   "keywords": ["orchestration", "subagents", "worktrees", "pull-requests", "review", "linear"],

@@ -26,10 +26,34 @@ export type Lane = {
   issues: string
   /** A fix lane (review or gate findings), not a planned one. */
   fix: boolean
+  /** A fix lane carrying a must or security finding: dropped, it still keeps the run from DONE. True unless set false. */
+  blocking: boolean
   status: LaneStatus
   retries: number
   /** The merged sha, the lane it waits for, or why it was dropped. */
   note: string
+  /** Once merged: the full sha the mod found on the branch. Never the agent's word. */
+  sha: string
+}
+
+/**
+ * What the mod saw when it ran one gate check itself (run_check): the only evidence DONE accepts.
+ * A check id, once run, stays required for the rest of the run, with the same command.
+ */
+export type Receipt = {
+  id: string
+  command: string
+  /** The checkout it ran in. */
+  cwd: string
+  /** HEAD of that checkout when it started, equal to the branch head then. */
+  headSha: string
+  /** The child's exit code; -1 when it timed out or could not start. */
+  exitCode: number
+  timedOut: boolean
+  startedAt: number
+  endedAt: number
+  /** The last lines of its output, for the deny message and the audit. */
+  tail: string
 }
 
 export type Run = {
@@ -43,6 +67,8 @@ export type Run = {
   /** Sub-agent reports since the last new commit. */
   reports: number
   lanes: Record<string, Lane>
+  /** The last receipt of every gate check, by its id. */
+  checks: Record<string, Receipt>
   failures: Record<string, number>
   quietWakes: number
   graceLeft: number

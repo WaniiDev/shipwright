@@ -21,7 +21,7 @@ Made without a human in the loop (issue text > plan doc > design > smallest safe
 <new env vars, defaults, operational effects, removed endpoints; or "None">
 
 ## Tests
-Final gate on `<sha>` (<environment>):
+Final gate on `<sha>` (<environment>), from the `run_check` receipts:
 | Command | Result |
 | --- | --- |
 

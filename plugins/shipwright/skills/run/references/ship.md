@@ -4,7 +4,7 @@ You drive the build: sub-agents build and review, and you check, merge and decid
 
 Every agent runs in the background (its definition says so), with `model` and `effort` from the plan (a lane's own override `models.implementer`). While agents run, end your turn with the line `Waiting for the lanes.`; each result arrives as a notification. A goal check-in or the watchdog's quiet-run notice before then gets the same line and no tool calls. Never poll, and never do an agent's work yourself.
 
-**Lanes table.** The mod holds it. Call `lane_update` on every change, fix lanes included (`fix: true`), several lanes in one call when they change together: `id`, `status` (`contract`, `building`, `retry`, `waiting`, `merged`, `dropped`) and a `note` (the merged sha, the lane it waits for, why it was dropped). Each call returns the whole table, a call with no lanes only reads it, and a compaction keeps it. Record `retry` before you send a lane its gaps: a refused one means the lane is out of retries. Without `lane_update` (mods off), keep the same rows in `RUN.md`. Save each agent's report to `reports/<agent name>.md` and keep one verdict line in context.
+**Lanes table.** The mod holds it. Call `lane_update` on every change, fix lanes included (`fix: true`), several lanes in one call when they change together: `id`, `status` (`contract`, `building`, `retry`, `waiting`, `merged`, `dropped`) and a `note` (the merged sha, the lane it waits for, why it was dropped). `merged` is refused unless the note's sha is a commit on the branch: record it after the merge, with the merge commit's sha. A fix lane is `blocking` (the default) while it carries a must or security finding; set `blocking: false` only for one that carries none, since a dropped blocking fix lane keeps the run from `DONE`. Each call returns the whole table, a call with no lanes only reads it, and a compaction keeps it. Record `retry` before you send a lane its gaps: a refused one means the lane is out of retries. Without `lane_update` (mods off), keep the same rows in `RUN.md`. Save each agent's report to `reports/<agent name>.md` and keep one verdict line in context.
 
 ## A wave
 
@@ -83,7 +83,7 @@ Then the next wave: each lane starts once its own contract is in.
 
 ## Final gate
 
-After the last wave and its fix lanes. If the base moved, merge it in first (prefer that to rebasing). In a clean worktree of the head (`check-gate-<n>`), run every gate command in the background and record exact counts in `RUN.md`. Each failure (the failing tests, the likely cause, the files) becomes a `must` fix lane; at most 2 fix rounds, and stop early when no fix merges. A flaky test is root-caused, and its fix proven with about 10 repeats.
+After the last wave and its fix lanes. If the base moved, merge it in first (prefer that to rebasing). In a clean worktree of the head (`check-gate-<n>`), run every gate command through `run_check` (`id`, `command`, `cwd` the gate worktree), several at once in one message, and record exact counts in `RUN.md`. The mod runs each command itself and keeps a receipt (exit code, the sha it ran on, the output's tail): those receipts, not your counts, are what `run_finish` accepts for `DONE`. Every check id you run stays required with its command, and a new commit makes every receipt stale, so after a fix merges run the checks again. A suite longer than 10 minutes is split into several checks (shards or filters). Without `run_check` (mods off), run them in the background with `cmd > <log> 2>&1; echo "exit=$?"`. Each failure (the failing tests, the likely cause, the files) becomes a `must` fix lane; at most 2 fix rounds, and stop early when no fix merges. A flaky test is root-caused, and its fix proven with about 10 repeats.
 
 Green: launch the whole-diff review and, with `ui` in the plan, one `shipwright:ui-auditor` per area (one for every screen when there are no areas), all at once, with the final prompts. Wait for all of them, then group every finding by file. Every actionable finding (`must` and `should`; security nits too) becomes a fix lane. The whole-diff review judges every earlier open finding again, so what it leaves open replaces them. If any fix merged, run the gate once more.
 
@@ -107,7 +107,7 @@ Write `reports/ship.json` (the report skill and delivery read it):
   "leftover": ["<worktree paths of lanes that never merged>"]
 }
 ```
-- `outcome`: `BLOCKED` when nothing shipped; `DONE` when every planned lane shipped, the gate is green and no `must` or security finding is open; else `PARTIAL`.
+- `outcome`: `BLOCKED` when nothing shipped; `DONE` when every planned lane shipped, the gate is green and no `must` or security finding is open; else `PARTIAL`. `run_finish` checks the part it can see (lanes merged on the branch, no blocking fix lane open, every `run_check` receipt passing on the current head) and refuses `DONE` with the reasons otherwise.
 - `gate.failures`: a red gate's failures, or a green gate's open `must` and security findings.
 - `open`: each problem once (the same file, a source file and its tests as one, and lines within 5), keeping the most severe; `security` is the open ones with `security`.
 - `tokens`: the sum of `total_tokens` over every agent's result; `null` if a result didn't report it.
