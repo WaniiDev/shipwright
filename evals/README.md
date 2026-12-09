@@ -16,11 +16,13 @@ node evals/run.mjs score <dir>
 
 Each result holds the acceptance tests passed and failed (of 9), the repo's own tests, the commits made, wall time, turns, cost and token usage as the CLI reported them, and the run's `GOAL:` line.
 
+The fixture is a small goal on purpose: BOARD-1 and BOARD-2 both change `addCard` in `src/board.mjs`, and BOARD-3 needs both. Since 5.0.0 a run should plan it as `small`, one lane that builds the three issues in order, with one whole-diff review and one gate. A run that cuts it into three lanes or two waves has missed the plan's first rule, whatever its score: look at the `Time` section of its final results for what that cost.
+
 ## Results
 
 No runs are recorded yet. Add a row per run, from its file in `results/`:
 
-| Date | Arm | Plugin | Acceptance | Wall time | Cost | GOAL line |
-| --- | --- | --- | --- | --- | --- | --- |
+| Date | Arm | Plugin | Size and lanes | Acceptance | Wall time | Time after the last merge | Cost | GOAL line |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 One fixture and one run per arm show little: run each arm a few times before reading anything into a difference, and before pruning a rule from the skills, run the shipwright arm with and without it.

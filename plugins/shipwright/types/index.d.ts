@@ -15,8 +15,11 @@ export type Limits = {
   maxRetries: number
 }
 
-/** planned: in the plan · contract: its tests are being written · retry: gaps sent back · waiting: on another lane · merged and dropped are final */
-export type LaneStatus = 'planned' | 'contract' | 'building' | 'retry' | 'waiting' | 'merged' | 'dropped'
+/**
+ * planned: in the plan · contract: its tests are being written · retry: gaps sent back · waiting: on another lane ·
+ * merged and dropped are final. A review row is reviewing, then reported; reviewing again for a fix check.
+ */
+export type LaneStatus = 'planned' | 'contract' | 'building' | 'retry' | 'waiting' | 'merged' | 'dropped' | 'reviewing' | 'reported'
 
 /** One row of the run's lane ledger, as `lane_update` last set it. */
 export type Lane = {
@@ -34,7 +37,18 @@ export type Lane = {
   note: string
   /** Once merged: the full sha the mod found on the branch. Never the agent's word. */
   sha: string
+  /** A review or audit, not a lane: it ships nothing, and no fix lane of its wave starts while it is reviewing. */
+  review: boolean
+  /** The files and folders the lane may change. Two open lanes never own the same one. */
+  owns: string[]
+  /** Milliseconds spent in each status it has left. */
+  times: Partial<Record<LaneStatus, number>>
+  /** When its current status began. */
+  since: number
 }
+
+/** A stage of the run (recon, plan, wave 1, finish, deliver) and when it began. */
+export type Stage = { name: string; at: number }
 
 /**
  * What the mod saw when it ran one gate check itself (run_check): the only evidence DONE accepts.
@@ -54,12 +68,24 @@ export type Receipt = {
   endedAt: number
   /** The last lines of its output, for the deny message and the audit. */
   tail: string
+  /** How long it was allowed to run. */
+  limitMs: number
+  /** Times the check has run, and the time all of them took. */
+  runs: number
+  totalMs: number
+  /** The check this one is a part of, when a slow check was cut into several; else empty. */
+  splitOf: string
 }
 
 export type Run = {
   branch: string
   repoDir: string
+  /** When the watchdog last started: a resume starts its budget again. */
   startedAt: number
+  /** When the run first started, kept through a resume: the run's wall time counts from here. */
+  firstStartedAt: number
+  /** The stages so far, in order: each lasts until the next begins. */
+  stages: Stage[]
   lastActivityAt: number
   checkedAt: number
   head: string

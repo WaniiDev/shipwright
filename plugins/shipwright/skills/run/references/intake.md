@@ -17,10 +17,11 @@ Ask with **two** `AskUserQuestion` calls, the second right after the first is an
 ## Second call: how it runs
 
 5. header `How to run`, `multiSelect: true`: "Which should the run do? Pick every one you want (Recommended: all four)."
-   `In one go`: no stops between steps · `Parallel lanes`: as many lanes per wave as have disjoint files; left out, one lane per wave · `Update issues along the way`: In Progress, checkpoints, In Review, Done (wherever the issues live) · `Contract tests first`: failing acceptance tests before any feature code
+   `In one go`: no stops between steps · `Parallel lanes`: as many lanes per wave as have disjoint files; left out, one lane per wave · `Update issues along the way`: In Progress, checkpoints, In Review, Done (wherever the issues live) · `Contract tests first`: failing acceptance tests from another agent before the feature code, for the lanes the run's size gives them to (a small goal: only the hardest part)
    The picked ones are on and the rest off; an empty answer keeps all four on.
-6. header `Time`: "How long may the run take before it wraps up?"
+6. header `Time`: "What is the most the run may take before it wraps up?"
    `8 h (Recommended)` · `4 h` · `12 h`
+   A ceiling, not a target: the run is sized to the goal after recon, and a small goal is planned for 1 to 2 hours.
 7. header `Results`: "Which final results do you want?"
    `Chat and PR body (Recommended)`: plus tracker checkpoints when the issues live in a tracker · `Also a report page`: a private, shareable Artifact
 8. header `UI checks`, only when the goal's words name screens, pages or UI: "How should the built screens be checked?"
@@ -37,6 +38,8 @@ mode: away | around
 finish: branch | pr | pr+merge
 defaults: one go, parallel, tracker updates, contract   (only what is on)
 budget: <hours>h
+size: small | medium | large   (Step 2 writes it; here only when the user said it)
+expect: <the size's planned time>   (Step 2 writes it)
 results: chat, pr-body[, tracker][, page]
 ui: both | desktop | skip
 branch: <feature branch>
@@ -44,7 +47,7 @@ started: <ISO time>
 ```
 Where each answer goes:
 - The models are the user's explicit choice: the plan's `models`, passed as `model` and `effort` on every agent of that role.
-- `defaults`: [the run skill](../SKILL.md)'s "Every run" rules for one go, parallel and tracker updates; without `contract`, the plan's `"contract": false`.
+- `defaults`: [the run skill](../SKILL.md)'s "Every run" rules for one go, parallel and tracker updates; without `contract`, every lane's `"contract": false`. Words such as "contracts everywhere" or "the full process" go on a `size:` line or a note for Step 2.
 - `budget`: `run_start`'s `max_hours`.
 - `ui`: the plan's `ui.sizes` (`desktop 1280×720` for desktop only); `skip` leaves `ui` out of the plan.
 

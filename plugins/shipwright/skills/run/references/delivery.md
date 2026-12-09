@@ -31,6 +31,8 @@ Blocked (from `blocked`): <each Done-when item left because a lane it needs didn
 Checked by hand: <each `untestable` item and each lane note (`lanes[].notes`) from the ship result, and how it was checked, or "None">
 
 Reviews: <rounds run; the findings fixed (`fixed`); each finding still open (`open`) and each nit (`reviews[].nits`), with why it stays>
+
+Run: <size>, <total time> (planned <expected>): <building> to build, <afterTheLastMerge> to review, fix and gate; the gate ran <gate.runs> time(s).
 ```
 Lane notes and nits are as of their lane or round, and a later fix may have closed them: check each against the final head and leave out what no longer holds. End the body with the session's attribution lines. If the gate runs again after the PR is opened, update the numbers.
 

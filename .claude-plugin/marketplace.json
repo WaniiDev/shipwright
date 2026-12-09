@@ -6,7 +6,7 @@
     {
       "name": "shipwright",
       "source": "./plugins/shipwright",
-      "description": "Orchestrate implementer and reviewer sub-agents in waves to ship a multi-issue goal as one PR, with contract tests, re-checked claims, tracker updates and a final report.",
+      "description": "Orchestrate implementer and reviewer sub-agents to ship a multi-issue goal as one PR, sized to the goal: lanes cut along files, contract tests for the hard parts, re-checked claims, one review-and-gate finish, tracker updates and a final report with where the time went.",
       "category": "productivity",
       "tags": ["orchestration", "subagents", "worktrees", "pull-requests", "linear"]
     }

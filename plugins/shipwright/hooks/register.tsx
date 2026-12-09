@@ -1,12 +1,13 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { ActiveGoal, ActivePlan, Lane, LaneStatus, Limits, Outcome, Receipt, Run } from '../types'
+import type { ActiveGoal, ActivePlan, Lane, LaneStatus, Limits, Outcome, Receipt, Run, Stage } from '../types'
 
 // Goal mode and exit paths for a shipwright run, enforced in code
 // instead of prose: start_goal (queues /goal and keeps its finish line in the
 // system prompt), run_start / run_finish tools, a progress and budget
-// watchdog, a quiet-run wake-up, the lane ledger (lane_update: the retry cap
-// and what DONE may claim), /shipwright-stop, a /goal clear on every
+// watchdog, a quiet-run wake-up, the lane ledger (lane_update: the retry cap,
+// one owner per file, reviews that report before their fixes start, the time
+// each stage and lane took, and what DONE may claim), /shipwright-stop, a /goal clear on every
 // terminal state, and command guards while a run is active. Before a run,
 // plan_step chains /shipwright:plan's commands: wayfinder, to-spec, to-tickets,
 // then a compaction and /shipwright:run.
@@ -23,11 +24,19 @@ const PLAN_STEP = 'mcp__shipwright__plan_step'
 const LANES = 'mcp__shipwright__lane_update'
 const CHECK = 'mcp__shipwright__run_check'
 const CHECK_ID = /^[\w.-]{1,40}$/
-/** process.run's own ceiling. */
-const MAX_CHECK_MINUTES = 10
+/** A check's limit unless it asks for more, and process.run's own ceiling. */
+const CHECK_MINUTES = 10
+/** The most a check may ask for; past process.run's ceiling it runs through process.spawn. */
+const MAX_CHECK_MINUTES = 30
+/** A check that used this share of its limit is slow: it may be split, and the mod says so. */
+const SLOW = 0.7
 const TAIL_CHARS = 2000
 const SHA = /\b[0-9a-f]{6,40}\b/
-const STATUSES: readonly LaneStatus[] = ['planned', 'contract', 'building', 'retry', 'waiting', 'merged', 'dropped']
+const STATUSES: readonly LaneStatus[] = ['planned', 'contract', 'building', 'retry', 'waiting', 'merged', 'dropped', 'reviewing', 'reported']
+const REVIEW_STATUSES: readonly LaneStatus[] = ['reviewing', 'reported', 'dropped']
+/** An agent holds the lane's files. */
+const ACTIVE: readonly LaneStatus[] = ['contract', 'building', 'retry', 'waiting']
+const MAX_STAGES = 60
 // The command each plan stage runs, by its name without a plugin prefix.
 const STEPS = { wayfinder: 'wayfinder', spec: 'to-spec', tickets: 'to-tickets' } as const
 const NEXT = ['wayfinder', 'spec', 'tickets', 'ship', 'stop'] as const
@@ -82,8 +91,52 @@ let run: Run | null = null
 function restore(stored: Run | null | undefined): Run | null {
   if (!stored) return null
   const lanes: Record<string, Lane> = {}
-  for (const [id, lane] of Object.entries(stored.lanes ?? {})) lanes[id] = { ...lane, blocking: lane.blocking ?? true, sha: lane.sha ?? '' }
-  return { ...stored, reports: stored.reports ?? 0, lanes, checks: stored.checks ?? {}, limits: { ...DEFAULTS, ...stored.limits } }
+  for (const [id, lane] of Object.entries(stored.lanes ?? {})) {
+    lanes[id] = { ...lane, blocking: lane.blocking ?? true, sha: lane.sha ?? '', review: lane.review ?? false, owns: lane.owns ?? [], times: lane.times ?? {}, since: lane.since ?? stored.startedAt }
+  }
+  const checks: Record<string, Receipt> = {}
+  for (const [id, receipt] of Object.entries(stored.checks ?? {})) {
+    checks[id] = { ...receipt, limitMs: receipt.limitMs ?? CHECK_MINUTES * 60_000, runs: receipt.runs ?? 1, totalMs: receipt.totalMs ?? receipt.endedAt - receipt.startedAt, splitOf: receipt.splitOf ?? '' }
+  }
+  return { ...stored, reports: stored.reports ?? 0, lanes, checks, firstStartedAt: stored.firstStartedAt ?? stored.startedAt, stages: stored.stages ?? [], limits: { ...DEFAULTS, ...stored.limits } }
+}
+
+// A path as the ledger compares it: forward slashes, no ./ in front, and a glob cut back to the folder it starts in.
+function ownedPath(path: string): string {
+  const parts = path.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').split('/').filter(part => part !== '' && part !== '.')
+  const glob = parts.findIndex(part => /[*?[{]/.test(part))
+  return (glob === -1 ? parts : parts.slice(0, glob)).join('/')
+}
+
+// The first path two lanes both own: the same file, or a folder one has and a file of it the other has. An empty
+// path is the whole repo.
+export function sharedPath(one: readonly string[], other: readonly string[]): string | undefined {
+  for (const a of one.map(ownedPath)) {
+    for (const b of other.map(ownedPath)) {
+      if (a === b || a === '' || b === '' || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return a.length >= b.length ? a || b : b
+    }
+  }
+  return undefined
+}
+
+function isOpen(lane: Lane): boolean {
+  return lane.status !== 'merged' && lane.status !== 'dropped'
+}
+
+// Two open lanes that would write the same file: lanes of one wave, or any two an agent is working in now.
+// A merge conflict costs more than the wave it saves, so the ledger refuses the plan instead.
+export function ownersClash(lanes: Record<string, Lane>, changed: ReadonlySet<string>): string | undefined {
+  const rows = Object.values(lanes).filter(lane => !lane.review && isOpen(lane) && lane.owns.length > 0)
+  for (const lane of rows) {
+    if (!changed.has(lane.id)) continue
+    for (const other of rows) {
+      if (other.id === lane.id) continue
+      if (lane.wave !== other.wave && !(ACTIVE.includes(lane.status) && ACTIVE.includes(other.status))) continue
+      const path = sharedPath(lane.owns, other.owns)
+      if (path !== undefined) return `Lanes ${lane.id} and ${other.id} both own ${path}: one lane per file at a time. Join them into one lane that builds both in order, or put one in a later wave (a fix lane: after the other merges).`
+    }
+  }
+  return undefined
 }
 
 function laneStatus(lane: Lane): string {
@@ -100,7 +153,16 @@ export function lanesTable(current: Run): string {
 // Lanes that keep a run from being DONE: a planned lane that isn't merged, or a fix lane still open. A dropped
 // fix lane counts only when it carried a must or security finding (blocking, the default).
 function unshipped(current: Run): Lane[] {
-  return Object.values(current.lanes).filter(lane => lane.status !== 'merged' && !(lane.fix && !lane.blocking && lane.status === 'dropped'))
+  return Object.values(current.lanes).filter(lane => !lane.review && lane.status !== 'merged' && !(lane.fix && !lane.blocking && lane.status === 'dropped'))
+}
+
+// The checks that were cut out of this one. With two or more, they stand in for it and it is no longer required.
+function splitsOf(current: Run, id: string): string[] {
+  return Object.values(current.checks).filter(receipt => receipt.splitOf === id).map(receipt => receipt.id)
+}
+
+function isRetired(current: Run, id: string): boolean {
+  return splitsOf(current, id).length >= 2
 }
 
 function short(sha: string): string {
@@ -113,10 +175,18 @@ function receiptLine(receipt: Receipt, head: string): string {
   return `${receipt.id} ${result} @${short(receipt.headSha)}${stale}`
 }
 
+// A check as the GOAL line and the table show it: its receipt, or the checks that stand in for it.
+function checkLine(current: Run, receipt: Receipt, head: string): string {
+  return isRetired(current, receipt.id) ? `${receipt.id} split into ${splitsOf(current, receipt.id).join(', ')}` : receiptLine(receipt, head)
+}
+
 export function checksTable(current: Run, head: string): string {
   const rows = Object.values(current.checks)
   if (rows.length === 0) return 'No gate checks run yet.'
-  return [`Gate checks (branch head ${short(head) || 'unknown'}):`, ...rows.map(receipt => `${receiptLine(receipt, head)} | ${receipt.command}`)].join('\n')
+  return [
+    `Gate checks (branch head ${short(head) || 'unknown'}):`,
+    ...rows.map(receipt => `${checkLine(current, receipt, head)} | ${span(receipt.endedAt - receipt.startedAt)} | ${receipt.command}`),
+  ].join('\n')
 }
 
 // The DONE predicate, fail-closed: every reason the run may not be DONE now, from the mod's own records and
@@ -127,10 +197,13 @@ export function doneGaps(current: Run, head: string): string[] {
   if (!lanes.some(lane => lane.status === 'merged')) gaps.push('no lane is merged (record the lanes with lane_update)')
   const open = unshipped(current)
   if (open.length > 0) gaps.push(`not merged: ${open.map(lane => `${lane.id} (${laneStatus(lane)}${lane.fix ? ', blocking fix' : ''})`).join(', ')}`)
+  const reviewing = lanes.filter(lane => lane.review && lane.status === 'reviewing')
+  if (reviewing.length > 0) gaps.push(`still reviewing: ${reviewing.map(lane => lane.id).join(', ')} (record each as reported, or dropped with why)`)
   const checks = Object.values(current.checks)
   if (checks.length === 0) gaps.push('no gate check was run by the mod (run every gate command with run_check)')
   if (head === '') gaps.push(`the head of ${current.branch} cannot be read`)
   for (const receipt of checks) {
+    if (isRetired(current, receipt.id)) continue
     if (receipt.timedOut || receipt.exitCode !== 0) gaps.push(`check ${receiptLine(receipt, head)}`)
     else if (head !== '' && receipt.headSha !== head) gaps.push(`check ${receipt.id} is stale: it passed @${short(receipt.headSha)}, the branch is @${short(head)}; run it again`)
   }
@@ -173,6 +246,39 @@ function duration(ms: number): string {
   return minutes % 60 === 0 ? `${minutes / 60}h` : `${Math.floor(minutes / 60)}h${minutes % 60}m`
 }
 
+// A short time, to the second below ten minutes: a check's 9m40s is not its 10m limit.
+function span(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  if (seconds < 60) return `${seconds}s`
+  if (seconds >= 600) return duration(ms)
+  return seconds % 60 === 0 ? `${seconds / 60}m` : `${Math.floor(seconds / 60)}m${seconds % 60}s`
+}
+
+// Where the run's wall time went: each stage, each lane and review by status, each gate check with its runs.
+// From the mod's own clock, so the final results need no piecing together from the conversation.
+export function timesReport(current: Run, now: number): string {
+  const end = current.phase === 'ended' || current.phase === 'stopped' ? current.lastActivityAt : now
+  const lines = [`Times (run ${duration(end - current.firstStartedAt)} so far):`]
+  const stages = current.stages.map((stage, at) => `${stage.name} ${duration((current.stages[at + 1]?.at ?? end) - stage.at)}`)
+  if (stages.length > 0) lines.push(`stages: ${stages.join(' · ')}`)
+  const rows = Object.values(current.lanes).map(lane => {
+    const spent: Partial<Record<LaneStatus, number>> = { ...lane.times }
+    if (isOpen(lane) && lane.status !== 'planned' && lane.status !== 'reported') spent[lane.status] = (spent[lane.status] ?? 0) + Math.max(0, end - lane.since)
+    const parts = STATUSES.filter(status => status !== 'planned' && (spent[status] ?? 0) > 0).map(status => `${status} ${duration(spent[status] ?? 0)}`)
+    return parts.length === 0 ? '' : `${lane.id}: ${parts.join(', ')}`
+  })
+  if (rows.some(row => row !== '')) lines.push(`lanes: ${rows.filter(row => row !== '').join(' · ')}`)
+  const checks = Object.values(current.checks).map(receipt => `${receipt.id} ${span(receipt.endedAt - receipt.startedAt)}${receipt.runs > 1 ? ` ×${receipt.runs} (${span(receipt.totalMs)})` : ''}`)
+  if (checks.length > 0) lines.push(`checks: ${checks.join(' · ')}; ${span(Object.values(current.checks).reduce((sum, receipt) => sum + receipt.totalMs, 0))} in all`)
+  return lines.join('\n')
+}
+
+function enterStage(current: Run, name: string, now: number): void {
+  const stage: Stage = { name: name.slice(0, 40), at: now }
+  if (current.stages[current.stages.length - 1]?.name === stage.name) return
+  current.stages = [...current.stages, stage].slice(-MAX_STAGES)
+}
+
 // Numbers, not sentences: ◷ time used of the budget, ↻ calls since the last commit of the limit, ▦ lanes merged
 // of those recorded. The reasons
 // and the summary are in the transcript already.
@@ -182,7 +288,7 @@ export function runView(current: Run, now: number): RunView {
   const budget = limits.maxHours * 3_600_000
   const time = Math.min(1, Math.max(0, elapsed / budget))
   const clock = `◷ ${duration(elapsed)}/${duration(budget)}`
-  const all = Object.values(current.lanes)
+  const all = Object.values(current.lanes).filter(lane => !lane.review)
   const lanes = all.length === 0 ? '' : `  ▦ ${all.filter(lane => lane.status === 'merged').length}/${all.length}`
   const calls = `↻ ${current.idleCalls}/${limits.maxIdleCalls}${lanes}`
   if (current.phase === 'active') {
@@ -235,11 +341,61 @@ async function git($: $, cwd: string, args: readonly string[]): Promise<{ ok: bo
 
 // process.run takes no shell. A POSIX sh: on Windows the one beside Git's (the Bash tool's own), else sh on PATH.
 async function posixShell($: $): Promise<string> {
-  const info = await $.session.info().catch(() => null)
-  if (info?.platform !== 'windows') return 'sh'
+  // session.info is newer than the mod's oldest build, where calling it throws: then a drive letter in git's own
+  // path says Windows.
+  let info: { platform?: string } | null = null
+  try {
+    info = await $.session.info()
+  } catch {
+    info = null
+  }
+  if (info?.platform !== undefined && info.platform !== 'windows') return 'sh'
   const ran = await $.process.run(['git', '--exec-path']).catch(() => null)
-  const root = ran?.exitCode === 0 ? ran.stdout.trim().replace(/\\/g, '/').replace(/\/(mingw64|mingw32|clangarm64|usr)\/libexec\/git-core$/i, '') : ''
+  const path = ran?.exitCode === 0 ? ran.stdout.trim().replace(/\\/g, '/') : ''
+  if (info?.platform !== 'windows' && !/^[A-Za-z]:\//.test(path)) return 'sh'
+  const root = path.replace(/\/(mingw64|mingw32|clangarm64|usr)\/libexec\/git-core$/i, '')
   return root === '' ? 'sh' : `${root}/bin/sh.exe`
+}
+
+// One gate command, to its end or its limit. Up to process.run's ceiling it is one call; a longer limit reads
+// the child through process.spawn, which has no ceiling, and ends it when the limit passes. A build without
+// process.spawn throws at the call: the check then runs under the ceiling, and its receipt says so in limitMs.
+// ran null: it did not finish in time, or could not start.
+type Ran = { ran: { exitCode: number; output: string } | null; limitMs: number }
+
+async function runShell($: $, shell: string, command: string, cwd: string, limitMs: number): Promise<Ran> {
+  const ceiling = CHECK_MINUTES * 60_000
+  const once = async (): Promise<Ran> => {
+    const capped = Math.min(limitMs, ceiling)
+    const ran = await $.process.run([shell, '-c', command], { cwd, timeoutMs: capped }).catch(() => null)
+    return { ran: ran === null ? null : { exitCode: ran.exitCode, output: `${ran.stdout}
+${ran.stderr}`.trim() }, limitMs: capped }
+  }
+  if (limitMs <= ceiling) return once()
+  let child: AsyncGenerator<{ text: string }, { code: number | null }>
+  try {
+    child = $.process.spawn({ argv: [shell, '-c', command], cwd })
+  } catch {
+    return once()
+  }
+  const late = new Promise<'late'>(resolve => {
+    $.clock.after(limitMs, () => resolve('late'))
+  })
+  let output = ''
+  try {
+    for (;;) {
+      const step = await Promise.race([child.next(), late])
+      if (step === 'late') {
+        // Leaving the stream is what ends the child.
+        void child.return({ code: null }).catch(() => undefined)
+        return { ran: null, limitMs }
+      }
+      if (step.done) return { ran: { exitCode: step.value.code ?? 1, output: output.trim() }, limitMs }
+      output = `${output}${step.value.text}`.slice(-4 * TAIL_CHARS)
+    }
+  } catch {
+    return { ran: null, limitMs }
+  }
 }
 
 function progress(current: Run, now: number): void {
@@ -346,7 +502,7 @@ const startSpec = {
 const finishSpec = {
   name: 'run_finish',
   description:
-    'End the shipwright run in exactly one terminal state. Call it last, after pushing the branch, saving state and removing lane worktrees. DONE: everything shipped and verified; the mod refuses it without a merged lane, with a lane or blocking fix lane not merged, or without a passing run_check receipt for every gate check on the current branch head. PARTIAL: some issues shipped, the rest listed. BLOCKED: only the user can unblock it (auth, secret, permission, approval) or the run cannot make progress.',
+    'End the shipwright run in exactly one terminal state. Call it last, after pushing the branch, saving state and removing lane worktrees. DONE: everything shipped and verified; the mod refuses it without a merged lane, with a lane or blocking fix lane not merged, with a review still reviewing, or without a passing run_check receipt for every gate check on the current branch head. Its result carries the times of the run. PARTIAL: some issues shipped, the rest listed. BLOCKED: only the user can unblock it (auth, secret, permission, approval) or the run cannot make progress.',
   isDeferred: true,
   inputSchema: {
     type: 'object',
@@ -412,19 +568,22 @@ async function commandNamed($: $, name: string): Promise<string | undefined> {
 const laneSpec = {
   name: 'lane_update',
   description:
-    "The shipwright run's lane ledger: record every lane when the plan is written and every status change after. It returns the whole table; with no lanes it only reads it. It refuses a retry past the limit (drop the lane instead), any change to a merged or dropped lane, and merged unless the note's sha is on the branch; run_finish refuses DONE while a planned lane or a blocking fix lane isn't merged.",
+    "The shipwright run's lane ledger: record every lane when the plan is written, every review and audit when it starts, and every status change after. It returns the whole table; with no lanes it reads it, with the gate checks and where the run's time went. It refuses a retry past the limit (drop the lane instead), any change to a merged or dropped lane, merged unless the note's sha is on the branch, two open lanes that own the same file (lanes of one wave, or any two being built now), and a fix lane that starts while a review of its wave is still reviewing; run_finish refuses DONE while a planned lane or a blocking fix lane isn't merged or a review is still reviewing.",
   isDeferred: true,
   inputSchema: {
     type: 'object',
     properties: {
+      stage: { type: 'string', description: 'The stage the run enters with this call (recon, plan, wave 1, finish, deliver): the mod keeps the time each one took.' },
       lanes: {
         type: 'array',
         items: {
           type: 'object',
           properties: {
             id: { type: 'string' },
-            status: { type: 'string', enum: STATUSES, description: 'retry: one more gap list sent back to the same implementer.' },
-            wave: { type: 'number' },
+            status: { type: 'string', enum: STATUSES, description: 'retry: one more gap list sent back to the same implementer. reviewing and reported: review rows only.' },
+            wave: { type: 'number', description: 'The finish (the whole-diff review, the audits and their fix lanes) is the wave after the last.' },
+            owns: { type: 'array', items: { type: 'string' }, description: 'The files and folders the lane may change, from the repo root. Give it for every lane and fix lane.' },
+            review: { type: 'boolean', description: 'A review or audit (review-wave-1, review-final, audit-lists): reviewing while it runs, reported when its findings are in. Fix lanes of its wave start only then.' },
             issues: { type: 'string', description: 'The issue keys the lane covers.' },
             fix: { type: 'boolean', description: 'A fix lane (review or gate findings), not a planned one.' },
             blocking: { type: 'boolean', description: 'Fix lanes: false only when it carries no must or security finding. A dropped blocking fix lane keeps the run from DONE.' },
@@ -440,7 +599,7 @@ const laneSpec = {
 const checkSpec = {
   name: 'run_check',
   description:
-    "Run one final-gate command yourself through the mod, which records a receipt: the exit code, the sha it ran on and the output's tail. These receipts are the only evidence run_finish accepts for DONE: every check id run once stays required, with the same command, and must have passed on the branch's current head. Run it in a clean checkout of the branch head (the gate worktree). It blocks until the command exits, at most 10 minutes.",
+    "Run one final-gate command yourself through the mod, which records a receipt: the exit code, the sha it ran on and the output's tail. These receipts are the only evidence run_finish accepts for DONE: every check id run once stays required, with the same command, and must have passed on the branch's current head. Run it in a clean checkout of the branch head (a gate worktree); checks in separate worktrees run side by side when called in one message. It blocks until the command exits or its limit passes. A check that timed out or ran close to its limit may be cut into parts: two or more checks that name it in split_of stand in for it.",
   isDeferred: true,
   inputSchema: {
     type: 'object',
@@ -448,7 +607,8 @@ const checkSpec = {
       id: { type: 'string', description: 'A short name for the check (typecheck, unit, e2e), letters, digits, . _ -.' },
       command: { type: 'string', description: 'The shell command, run by sh -c. Fixed once the id has run.' },
       cwd: { type: 'string', description: 'Absolute path of a clean checkout at the branch head.' },
-      timeout_minutes: { type: 'number', description: `Default and most: ${MAX_CHECK_MINUTES}. Split a longer suite into several checks.` },
+      timeout_minutes: { type: 'number', description: `Default ${CHECK_MINUTES}, at most ${MAX_CHECK_MINUTES}. Prefer parts of about 5 minutes that run side by side to one long check.` },
+      split_of: { type: 'string', description: 'The id of a check this one is a part of. Allowed only when that check timed out or used most of its limit, never to replace a failing one.' },
     },
     required: ['id', 'command', 'cwd'],
   },
@@ -628,6 +788,8 @@ export const register: Register = on => {
       branch,
       repoDir,
       startedAt: now,
+      firstStartedAt: resumed?.firstStartedAt ?? now,
+      stages: resumed?.stages ?? [{ name: 'recon', at: now }],
       lastActivityAt: now,
       checkedAt: now,
       head: '',
@@ -674,24 +836,31 @@ export const register: Register = on => {
       }
     }
     // The GOAL line carries what the mod itself saw, so the human audits receipts, not the summary.
-    const receipts = run === null ? [] : Object.values(run.checks).map(receipt => receiptLine(receipt, head))
+    const finishing = run
+    const receipts = finishing === null ? [] : Object.values(finishing.checks).map(receipt => checkLine(finishing, receipt, head))
     const told = receipts.length > 0 ? `${summary} [gate: ${receipts.join(', ')}]` : summary
     const line = finalLine(outcome, told, userAction)
+    let times = ''
     if (run !== null) {
+      run.lastActivityAt = await $.clock.now()
       end($, run, 'ended', outcome, userAction ? `${told}; you must: ${userAction}` : told)
+      times = `\n\n${timesReport(run, run.lastActivityAt)}`
       await save($)
     }
     return {
-      result: `Run recorded as ${outcome}. Make no more tool calls, apart from the app's own end-of-turn wrap-up if it asks for one. End your reply with this exact line:\n${line}`,
+      result: `Run recorded as ${outcome}. Make no more tool calls, apart from the app's own end-of-turn wrap-up if it asks for one. End your reply with this exact line:\n${line}${times}`,
     }
   }).catch(() => ({ deny: 'run_finish failed inside the shipwright mod; end your reply with the GOAL line yourself.' }))
 
   on('tool.call', { tool: LANES }, async ($, e) => {
     if (run === null || run.phase === 'ended' || run.phase === 'stopped') return { deny: 'lane_update needs an active run: call run_start first.' }
     const current = run
-    const rows = (e as unknown as { lanes?: unknown }).lanes
+    const { lanes: rows, stage } = e as unknown as { lanes?: unknown; stage?: unknown }
+    const now = await $.clock.now()
     // Every row is checked before any is kept, so a refused call changes nothing.
     const lanes = { ...current.lanes }
+    const changed = new Set<string>()
+    const started: Lane[] = []
     for (const row of Array.isArray(rows) ? rows : []) {
       const one = (row ?? {}) as Record<string, unknown>
       const text = (key: string) => (typeof one[key] === 'string' ? (one[key] as string).trim() : '')
@@ -699,6 +868,10 @@ export const register: Register = on => {
       const status = STATUSES.find(each => each === one.status)
       if (id === '' || status === undefined) return { deny: `Each lane needs id and status: one of ${STATUSES.join(', ')}.` }
       const before = lanes[id]
+      const review = typeof one.review === 'boolean' ? one.review : (before?.review ?? false)
+      if (review !== REVIEW_STATUSES.includes(status) && status !== 'dropped') {
+        return { deny: review ? `Review ${id} is reviewing, reported or dropped; it is not a lane.` : `Lane ${id}: ${status} is for a review or audit row (review: true).` }
+      }
       if (before !== undefined && before.status !== status && (before.status === 'merged' || before.status === 'dropped')) {
         return { deny: `Lane ${id} is ${before.status}, which is final. New work on its files is a fix lane with its own id.` }
       }
@@ -720,7 +893,11 @@ export const register: Register = on => {
         sha = found.out
       }
       const fix = typeof one.fix === 'boolean' ? one.fix : (before?.fix ?? false)
-      lanes[id] = {
+      const owns = Array.isArray(one.owns) ? one.owns.filter((path): path is string => typeof path === 'string' && path.trim() !== '') : (before?.owns ?? [])
+      const moved = before === undefined || before.status !== status
+      const times = { ...before?.times }
+      if (before !== undefined && moved) times[before.status] = (times[before.status] ?? 0) + Math.max(0, now - before.since)
+      const lane: Lane = {
         id,
         wave: num(one.wave, before?.wave ?? 1),
         issues: text('issues') || (before?.issues ?? ''),
@@ -730,11 +907,30 @@ export const register: Register = on => {
         retries,
         note,
         sha,
+        review,
+        owns,
+        times,
+        since: moved ? now : (before?.since ?? now),
+      }
+      lanes[id] = lane
+      changed.add(id)
+      if (fix && moved && ACTIVE.includes(status) && !(before !== undefined && ACTIVE.includes(before.status))) started.push(lane)
+    }
+    // Findings that arrive after their round's fix lanes have started cost a lane each: every review of the wave
+    // reports first, then all of its findings are grouped once.
+    for (const lane of started) {
+      const pending = Object.values(lanes).filter(other => other.review && other.wave === lane.wave && other.status === 'reviewing')
+      if (pending.length > 0) {
+        return { deny: `Fix lane ${lane.id} can't start yet: ${pending.map(other => other.id).join(', ')} of wave ${lane.wave} ${pending.length === 1 ? 'is' : 'are'} still reviewing. Wait for every review and audit of the round, then group all their findings by the lane that owns the files.` }
       }
     }
+    const clash = ownersClash(lanes, changed)
+    if (clash !== undefined) return { deny: clash }
     current.lanes = lanes
+    if (typeof stage === 'string' && stage.trim() !== '') enterStage(current, stage.trim(), now)
     await save($)
-    return { result: lanesTable(current) }
+    if (changed.size > 0) return { result: lanesTable(current) }
+    return { result: `${lanesTable(current)}\n\n${checksTable(current, await headOf($, current))}\n\n${timesReport(current, now)}` }
   }).catch(() => ({ deny: 'lane_update failed inside the shipwright mod; keep the lanes table in RUN.md instead.' }))
 
   // The gate's evidence: the mod runs the command and records what it saw. Nothing an agent writes becomes a receipt.
@@ -751,6 +947,16 @@ export const register: Register = on => {
     if (before !== undefined && before.command !== command) {
       return { deny: `Check ${id} runs \`${before.command}\`; its command is fixed. A different command is a check with its own id, and ${id} stays required.` }
     }
+    // A slow check may be cut into parts; a failing one may not be cut away.
+    const splitOf = before?.splitOf || text('split_of')
+    if (before === undefined && splitOf !== '') {
+      const whole = current.checks[splitOf]
+      if (whole === undefined || splitOf === id) return { deny: `split_of names a check that has run; ${splitOf} is not one.` }
+      const slow = whole.timedOut || whole.endedAt - whole.startedAt >= whole.limitMs * SLOW
+      if (!slow) {
+        return { deny: `Check ${splitOf} neither timed out nor ran close to its limit (${span(whole.endedAt - whole.startedAt)} of ${span(whole.limitMs)}), so it stays required as it is. A failing check is fixed, not split.` }
+      }
+    }
     const guard = guardReason(command)
     if (guard !== undefined) return { deny: `shipwright guard: ${guard}.` }
 
@@ -762,12 +968,14 @@ export const register: Register = on => {
     const dirty = await git($, cwd, ['status', '--porcelain', '--untracked-files=no'])
     if (!dirty.ok || dirty.out !== '') return { deny: `${cwd} has uncommitted changes to tracked files; a receipt must be for the commit alone. Use a clean worktree of the head.` }
 
-    const minutes = Math.min(num(input.timeout_minutes, MAX_CHECK_MINUTES), MAX_CHECK_MINUTES)
     const startedAt = await $.clock.now()
     const shell = await posixShell($)
-    const ran = await $.process.run([shell, '-c', command], { cwd, timeoutMs: minutes * 60_000 }).catch(() => null)
+    const { ran, limitMs } = await runShell($, shell, command, cwd, Math.min(num(input.timeout_minutes, CHECK_MINUTES), MAX_CHECK_MINUTES) * 60_000)
+    const minutes = Math.round(limitMs / 60_000)
     const endedAt = await $.clock.now()
-    const output = ran === null ? `did not finish within ${minutes} min, or could not start (${shell})` : `${ran.stdout}\n${ran.stderr}`.trim()
+    const output = ran === null ? `did not finish within ${minutes} min, or could not start (${shell})` : ran.output
+    // Checks called in one message run side by side: read the earlier receipt again, not the one from before the wait.
+    const earlier = current.checks[id]
     const receipt: Receipt = {
       id,
       command,
@@ -778,6 +986,10 @@ export const register: Register = on => {
       startedAt,
       endedAt,
       tail: output.slice(-TAIL_CHARS),
+      limitMs,
+      runs: (earlier?.runs ?? 0) + 1,
+      totalMs: (earlier?.totalMs ?? 0) + (endedAt - startedAt),
+      splitOf,
     }
     current.checks = { ...current.checks, [id]: receipt }
     current.lastActivityAt = endedAt
@@ -790,8 +1002,16 @@ export const register: Register = on => {
     }
     await save($)
     const notice = current.phase === 'wrapup' ? `\n\n${wrapUpNotice(current)}` : ''
+    const took = endedAt - startedAt
+    const parts = splitOf === '' ? [] : splitsOf(current, splitOf)
+    const split =
+      splitOf === '' ? '' : parts.length >= 2 ? `\n${splitOf} is split into ${parts.join(', ')}: they stand in for it.` : `\n${splitOf} stays required until a second check names it in split_of.`
+    const slow =
+      receipt.timedOut || took >= limitMs * SLOW
+        ? `\nSlow: ${span(took)} of its ${minutes} min limit. Before it runs again, cut it into parts of about 5 minutes (two or more checks with split_of: "${id}"), each in its own worktree with its own state folder, DB and port, called in one message so they run side by side.`
+        : ''
     return {
-      result: `${passed ? 'PASS' : 'FAIL'} ${receiptLine(receipt, branchHead)} (${Math.round((endedAt - startedAt) / 1000)}s)\n--- output tail ---\n${receipt.tail}\n\n${checksTable(current, branchHead)}${notice}`,
+      result: `${passed ? 'PASS' : 'FAIL'} ${receiptLine(receipt, branchHead)} (${Math.round(took / 1000)}s)${split}${slow}\n--- output tail ---\n${receipt.tail}\n\n${checksTable(current, branchHead)}${notice}`,
     }
   }).catch(() => ({ deny: 'run_check failed inside the shipwright mod; no receipt was recorded, so DONE stays refused. Finish as PARTIAL if it keeps failing.' }))
 

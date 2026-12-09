@@ -4,7 +4,7 @@ description: Show a shipwright run's progress as a compact icon list.
 disable-model-invocation: true
 ---
 
-Answer from `RUN.md`, the task list, the lanes table (`lane_update` with no lanes, loaded with `ToolSearch`; else the one in `RUN.md`: one row per lane, with its status), the merges, the checks and the PR. An agent still running is 🔄; never guess its result. No prose, no preamble.
+Answer from `RUN.md`, the task list, the lanes table (`lane_update` with no lanes, loaded with `ToolSearch`, which also gives the gate's checks and the time each stage has taken; else the one in `RUN.md`: one row per lane, with its status), the merges, the checks and the PR. An agent still running is 🔄; never guess its result. No prose, no preamble.
 
 ```
 ✅ done · 🔄 running · ⏳ waiting · ❌ failed · ⚠️ needs you
@@ -17,6 +17,8 @@ Answer from `RUN.md`, the task list, the lanes table (`lane_update` with no lane
 - ✅ unit + integration: <pass> pass, <fail> fail
 **PR**
 - ⏳ not opened   (or ✅ #<n> green, mergeable)
+**Time**
+- <size> run, <elapsed> of <expected> planned · <stage> <time> · …
 
 ⚠️ <one line per thing the user must act on>
 ```
