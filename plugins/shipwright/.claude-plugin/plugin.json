@@ -1,6 +1,6 @@
 {
   "name": "shipwright",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Ship a goal (an issue and its sub-issues) as one PR on one branch, in time that fits its size: intake asks which models and effort to use and whether you will be away, the plan sizes the run and cuts lanes along files, and the orchestrator drives implementer sub-agents in their own worktrees: contract tests for the hard parts, every claim checked, lanes merged as they're ready, then the gate, a whole-diff review and the UI audits together, and one fix round by the agents that built the code. You get the PR, tracker updates and a final report with where the time went. A built-in watchdog and lane ledger end the run as DONE, PARTIAL or BLOCKED instead of looping, and refuse DONE unless every planned lane is merged on the branch and every gate check, run by the mod itself, passed on the current head.",
   "author": { "name": "WaniiDev" },
   "license": "MIT",

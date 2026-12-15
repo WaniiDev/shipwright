@@ -84,7 +84,7 @@ Gaps: `SendMessage` to `lane-<id>`: "These gaps remain. Close each one, commit, 
 
 ### 4. Merge
 
-Merge each lane as soon as it is ready; don't wait for the rest of the wave. In the main checkout: `git merge --no-ff lane-<id> -m "Merge <issues>: <summary>"` plus the brief's trailers. Disjoint lanes merge clean. A conflict in a generated file (a migration snapshot, a lockfile) is never resolved by hand: take either side, finish the merge, regenerate the file with the brief's command and commit that. Any other conflict means two lanes met in a file: resolve it per hunk, keeping both sides' intent, else `git merge --abort` and treat it as a gap. Then run the fast checks in the check worktree at the new head (`git worktree add --detach <repo>/.claude/worktrees/check HEAD` the first time, with dependencies installed once; after that `git -C <repo>/.claude/worktrees/check checkout --detach <head>`), not in the main checkout, whose test runner would pick up the lane worktrees. Fix only what the merge broke, as its own commit. Push (unless `"push": false`). Keep the lane's worktree and branch. Note the merged sha in the lanes table, and its untestable and waived items in `RUN.md`.
+Merge each lane as soon as it is ready; don't wait for the rest of the wave. In the main checkout: `git merge --no-ff lane-<id> -m "Merge <issues>: <summary>"` plus the brief's trailers. Disjoint lanes merge clean. A conflict in a generated file (a migration snapshot, a lockfile) is never resolved by hand: take either side, finish the merge, regenerate the file with the brief's command and commit that. Any other conflict means two lanes met in a file: resolve it per hunk, keeping both sides' intent, else `git merge --abort` and treat it as a gap. Then run the profile’s post-merge checks (default: fast checks) in the check worktree at the new head (`git worktree add --detach <repo>/.claude/worktrees/check HEAD` the first time, with dependencies installed once; after that `git -C <repo>/.claude/worktrees/check checkout --detach <head>`), not in the main checkout, whose test runner would pick up the lane worktrees. Fix only what the merge broke, as its own commit. Push (unless `"push": false`). Keep the lane's worktree and branch. Note the merged sha in the lanes table, and its untestable and waived items in `RUN.md`.
 
 ### 5. Review the wave
 
@@ -124,9 +124,11 @@ A finding or a failed check goes back to **the agent that built the code**. It h
 
 After the last wave and its fix lanes: `lane_update` with `stage: "finish"`. The finish is recorded as the wave after the last. If the base moved, merge it in first (prefer that to rebasing).
 
-### 1. Everything that reads, at once
+### 1. Schedule the gate and reviews
 
-In one message, on the same head:
+Follow the resource assignments from the plan for this round and every later round. Pass each assigned `resource` to `run_check`. The mod queues checks sharing that resource. Without the mod, wait for the previous check in the slot to finish. A slot shared with an agent (such as a browser auditor) must be scheduled in separate batches by the orchestrator. Run independent work together.
+
+On the same head, one message per available batch:
 - **The gate.** Every command of the plan's `checks.full` through `run_check` (`id`, `command`, `cwd`, and `timeout_minutes` where the plan names `minutes`). The mod runs each command itself and keeps a receipt (exit code, the sha it ran on, how long it took, the output's tail): those receipts, not your counts, are what `run_finish` accepts for `DONE`. Checks called in one message run side by side, so each heavy part has its own gate worktree (`git worktree add --detach <repo>/.claude/worktrees/<worktree> <head>`), its own DB, port and state folder, with dependencies installed once; the checks that only read the tree share one. Without `run_check` (mods off), run them in the background with `cmd > <log> 2>&1; echo "exit=$?"`.
 - **The whole-diff review**: one `shipwright:reviewer` named `review-final`, with the final prompt.
 - **The UI audits**, with `ui` in the plan: one `shipwright:ui-auditor` per area (one for every screen when there are no areas), named `audit-<area>`.
@@ -147,7 +149,7 @@ All of the list, as [Fixes](#fixes) (`final-fix<n>`), every owner at once. Gate 
 
 ### 4. Check the fixes, once
 
-In one message, on the new head:
+On the new head, one message per available batch:
 - **The gate again**, every check, in the kept gate worktrees (`git -C <worktree> checkout --detach <head>`; install again only if the lockfile changed). A new commit makes every receipt stale, and only this run's receipts count.
 - **The same reviewer** (`SendMessage` to `review-final`; row back to `reviewing`): "Fix check. In your worktree: git checkout --detach <head>. Diff: git diff <head before the fixes>..<head>. For each finding below, say whether its fix closes it, and report anything the fixes broke nearby: a changed query's cost included. Findings: <the list>." It knows the diff already, so this takes minutes.
 - **The same auditors**, for the screens whose findings were fixed (`SendMessage` to `audit-<area>`): "Re-shoot only these screens on <head> and say whether each finding is closed: <findings>."

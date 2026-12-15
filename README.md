@@ -151,3 +151,9 @@ Every run, without being told, goes in one go (no "shall I continue?", no waitin
 ## License
 
 [MIT](LICENSE)
+
+## Verification profiles (5.1.0)
+
+A repository can put a `SHIPWRIGHT.md` file at the root of its base revision. The run skill reads it during recon. Describe the baseline command, the lane command with explicit test targets, the post-merge command and all required final commands. Give the expected CPU and browser limits and name the slots that checks share. The skill resolves commands into RUN.md. The brief includes just the checks every implementer should run.
+
+For example, on a two-core machine, give the build and local test suite `resource: "local-cpu"` and a remote suite `resource: "remote-ci"`. Within a session the mod queues calls to `run_check` with the same resource before checking the revision and starting the timeout. Unassigned calls retain the original parallel behavior. Each check still needs its own passing receipt on the current head. The orchestrator schedules agent work separately because only gate commands use this queue.

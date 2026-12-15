@@ -14,8 +14,8 @@ Mode: <away: never ask; decide by issue > plan > design > repo docs/ADRs > small
 - Port: `<PORT var>` = the port your task names. Browser: <notes>. Local config to copy and never commit: <files>.
 - Merges (the check worktree of the feature branch): DB `<db>`, port `<port>`. The gate's parts: each its own DB, port and state folder (`<VAR>`), as the plan lists them.
 
-## Checks (all of them before you finish)
-- `<typecheck>` · `<typecheck tests>` · `<lint>` · `<unused-code>`
+## Lane checks (all of them before you finish, exclude gate-only commands)
+- <profile lane command and its explicit base and targets, or the discovered fast checks>
 - Focused unit tests: `<cmd> <paths>` (don't export e2e-only flags such as `<FLAG>` for unit runs)
 - e2e: `<cmd> <filter from your task>`
 - Already failing on the base (don't fix, don't re-prove): <list | none>

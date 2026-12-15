@@ -608,6 +608,7 @@ const checkSpec = {
       command: { type: 'string', description: 'The shell command, run by sh -c. Fixed once the id has run.' },
       cwd: { type: 'string', description: 'Absolute path of a clean checkout at the branch head.' },
       timeout_minutes: { type: 'number', description: `Default ${CHECK_MINUTES}, at most ${MAX_CHECK_MINUTES}. Prefer parts of about 5 minutes that run side by side to one long check.` },
+      resource: { type: 'string', description: 'Optional exclusive resource name, e.g. local-cpu or browser. Checks sharing it queue before validating HEAD and starting the timeout.' },
       split_of: { type: 'string', description: 'The id of a check this one is a part of. Allowed only when that check timed out or used most of its limit, never to replace a failing one.' },
     },
     required: ['id', 'command', 'cwd'],
@@ -933,6 +934,24 @@ export const register: Register = on => {
     return { result: `${lanesTable(current)}\n\n${checksTable(current, await headOf($, current))}\n\n${timesReport(current, now)}` }
   }).catch(() => ({ deny: 'lane_update failed inside the shipwright mod; keep the lanes table in RUN.md instead.' }))
 
+  // Serialize only callers sharing an explicit resource. A queued check still has
+  // to validate the current revision and earn its own receipt when it starts.
+  const queues = new Map<string, Promise<void>>()
+  async function schedule<T>(resource: string, task: () => Promise<T>): Promise<T> {
+    if (!resource) return task()
+    const previous = queues.get(resource)
+    let release!: () => void
+    const turn = new Promise<void>(resolve => { release = resolve })
+    queues.set(resource, turn)
+    try {
+      await previous
+      return await task()
+    } finally {
+      release()
+      if (queues.get(resource) === turn) queues.delete(resource)
+    }
+  }
+
   // The gate's evidence: the mod runs the command and records what it saw. Nothing an agent writes becomes a receipt.
   on('tool.call', { tool: CHECK }, async ($, e) => {
     if (run === null || run.phase === 'ended' || run.phase === 'stopped') return { deny: 'run_check needs an active run: call run_start first.' }
@@ -943,76 +962,81 @@ export const register: Register = on => {
     const command = text('command')
     const cwd = text('cwd')
     if (!CHECK_ID.test(id) || command === '' || cwd === '') return { deny: 'run_check needs id (letters, digits, . _ -), command and cwd.' }
-    const before = current.checks[id]
-    if (before !== undefined && before.command !== command) {
-      return { deny: `Check ${id} runs \`${before.command}\`; its command is fixed. A different command is a check with its own id, and ${id} stays required.` }
-    }
-    // A slow check may be cut into parts; a failing one may not be cut away.
-    const splitOf = before?.splitOf || text('split_of')
-    if (before === undefined && splitOf !== '') {
-      const whole = current.checks[splitOf]
-      if (whole === undefined || splitOf === id) return { deny: `split_of names a check that has run; ${splitOf} is not one.` }
-      const slow = whole.timedOut || whole.endedAt - whole.startedAt >= whole.limitMs * SLOW
-      if (!slow) {
-        return { deny: `Check ${splitOf} neither timed out nor ran close to its limit (${span(whole.endedAt - whole.startedAt)} of ${span(whole.limitMs)}), so it stays required as it is. A failing check is fixed, not split.` }
+    const resource = text('resource')
+    if (resource && !CHECK_ID.test(resource)) return { deny: 'Use letters, digits, . _ - for resource.' }
+    return schedule(resource, async () => {
+      if (current !== run || current.phase === 'ended' || current.phase === 'stopped') return { deny: 'The run ended while this check was queued.' }
+      const before = current.checks[id]
+      if (before !== undefined && before.command !== command) {
+        return { deny: `Check ${id} runs \`${before.command}\`; its command is fixed. A different command is a check with its own id, and ${id} stays required.` }
       }
-    }
-    const guard = guardReason(command)
-    if (guard !== undefined) return { deny: `shipwright guard: ${guard}.` }
+      // A slow check may be cut into parts; a failing one may not be cut away.
+      const splitOf = before?.splitOf || text('split_of')
+      if (before === undefined && splitOf !== '') {
+        const whole = current.checks[splitOf]
+        if (whole === undefined || splitOf === id) return { deny: `split_of names a check that has run; ${splitOf} is not one.` }
+        const slow = whole.timedOut || whole.endedAt - whole.startedAt >= whole.limitMs * SLOW
+        if (!slow) {
+          return { deny: `Check ${splitOf} neither timed out nor ran close to its limit (${span(whole.endedAt - whole.startedAt)} of ${span(whole.limitMs)}), so it stays required as it is. A failing check is fixed, not split.` }
+        }
+      }
+      const guard = guardReason(command)
+      if (guard !== undefined) return { deny: `shipwright guard: ${guard}.` }
 
-    const branchHead = await headOf($, current)
-    const at = await git($, cwd, ['rev-parse', 'HEAD'])
-    if (!at.ok || branchHead === '' || at.out !== branchHead) {
-      return { deny: `run_check runs only at the head of ${current.branch} (${short(branchHead) || 'unreadable'}); ${cwd} is at ${short(at.out) || 'no commit'}. Check out the head in a clean worktree.` }
-    }
-    const dirty = await git($, cwd, ['status', '--porcelain', '--untracked-files=no'])
-    if (!dirty.ok || dirty.out !== '') return { deny: `${cwd} has uncommitted changes to tracked files; a receipt must be for the commit alone. Use a clean worktree of the head.` }
+      const branchHead = await headOf($, current)
+      const at = await git($, cwd, ['rev-parse', 'HEAD'])
+      if (!at.ok || branchHead === '' || at.out !== branchHead) {
+        return { deny: `run_check runs only at the head of ${current.branch} (${short(branchHead) || 'unreadable'}); ${cwd} is at ${short(at.out) || 'no commit'}. Check out the head in a clean worktree.` }
+      }
+      const dirty = await git($, cwd, ['status', '--porcelain', '--untracked-files=no'])
+      if (!dirty.ok || dirty.out !== '') return { deny: `${cwd} has uncommitted changes to tracked files; a receipt must be for the commit alone. Use a clean worktree of the head.` }
 
-    const startedAt = await $.clock.now()
-    const shell = await posixShell($)
-    const { ran, limitMs } = await runShell($, shell, command, cwd, Math.min(num(input.timeout_minutes, CHECK_MINUTES), MAX_CHECK_MINUTES) * 60_000)
-    const minutes = Math.round(limitMs / 60_000)
-    const endedAt = await $.clock.now()
-    const output = ran === null ? `did not finish within ${minutes} min, or could not start (${shell})` : ran.output
-    // Checks called in one message run side by side: read the earlier receipt again, not the one from before the wait.
-    const earlier = current.checks[id]
-    const receipt: Receipt = {
-      id,
-      command,
-      cwd,
-      headSha: at.out,
-      exitCode: ran === null ? -1 : ran.exitCode,
-      timedOut: ran === null,
-      startedAt,
-      endedAt,
-      tail: output.slice(-TAIL_CHARS),
-      limitMs,
-      runs: (earlier?.runs ?? 0) + 1,
-      totalMs: (earlier?.totalMs ?? 0) + (endedAt - startedAt),
-      splitOf,
-    }
-    current.checks = { ...current.checks, [id]: receipt }
-    current.lastActivityAt = endedAt
-    const passed = receipt.exitCode === 0
-    if (!passed) {
-      const key = failureKey(`run_check ${id}`)
-      const count = (current.failures[key] ?? 0) + 1
-      current.failures[key] = count
-      if (count >= current.limits.maxSameFailure) wrapUp(current, `check ${id} failed ${count} times with no new commit`)
-    }
-    await save($)
-    const notice = current.phase === 'wrapup' ? `\n\n${wrapUpNotice(current)}` : ''
-    const took = endedAt - startedAt
-    const parts = splitOf === '' ? [] : splitsOf(current, splitOf)
-    const split =
-      splitOf === '' ? '' : parts.length >= 2 ? `\n${splitOf} is split into ${parts.join(', ')}: they stand in for it.` : `\n${splitOf} stays required until a second check names it in split_of.`
-    const slow =
-      receipt.timedOut || took >= limitMs * SLOW
-        ? `\nSlow: ${span(took)} of its ${minutes} min limit. Before it runs again, cut it into parts of about 5 minutes (two or more checks with split_of: "${id}"), each in its own worktree with its own state folder, DB and port, called in one message so they run side by side.`
-        : ''
-    return {
-      result: `${passed ? 'PASS' : 'FAIL'} ${receiptLine(receipt, branchHead)} (${Math.round(took / 1000)}s)${split}${slow}\n--- output tail ---\n${receipt.tail}\n\n${checksTable(current, branchHead)}${notice}`,
-    }
+      const startedAt = await $.clock.now()
+      const shell = await posixShell($)
+      const { ran, limitMs } = await runShell($, shell, command, cwd, Math.min(num(input.timeout_minutes, CHECK_MINUTES), MAX_CHECK_MINUTES) * 60_000)
+      const minutes = Math.round(limitMs / 60_000)
+      const endedAt = await $.clock.now()
+      const output = ran === null ? `did not finish within ${minutes} min, or could not start (${shell})` : ran.output
+      // Checks called in one message run side by side: read the earlier receipt again, not the one from before the wait.
+      const earlier = current.checks[id]
+      const receipt: Receipt = {
+        id,
+        command,
+        cwd,
+        headSha: at.out,
+        exitCode: ran === null ? -1 : ran.exitCode,
+        timedOut: ran === null,
+        startedAt,
+        endedAt,
+        tail: output.slice(-TAIL_CHARS),
+        limitMs,
+        runs: (earlier?.runs ?? 0) + 1,
+        totalMs: (earlier?.totalMs ?? 0) + (endedAt - startedAt),
+        splitOf,
+      }
+      current.checks = { ...current.checks, [id]: receipt }
+      current.lastActivityAt = endedAt
+      const passed = receipt.exitCode === 0
+      if (!passed) {
+        const key = failureKey(`run_check ${id}`)
+        const count = (current.failures[key] ?? 0) + 1
+        current.failures[key] = count
+        if (count >= current.limits.maxSameFailure) wrapUp(current, `check ${id} failed ${count} times with no new commit`)
+      }
+      await save($)
+      const notice = current.phase === 'wrapup' ? `\n\n${wrapUpNotice(current)}` : ''
+      const took = endedAt - startedAt
+      const parts = splitOf === '' ? [] : splitsOf(current, splitOf)
+      const split =
+        splitOf === '' ? '' : parts.length >= 2 ? `\n${splitOf} is split into ${parts.join(', ')}: they stand in for it.` : `\n${splitOf} stays required until a second check names it in split_of.`
+      const slow =
+        receipt.timedOut || took >= limitMs * SLOW
+          ? `\nSlow: ${span(took)} of its ${minutes} min limit. Before it runs again, cut it into parts of about 5 minutes (two or more checks with split_of: "${id}"), each in its own worktree with its own state folder, DB and port, called in one message so they run side by side.`
+          : ''
+      return {
+        result: `${passed ? 'PASS' : 'FAIL'} ${receiptLine(receipt, branchHead)} (${Math.round(took / 1000)}s)${split}${slow}\n--- output tail ---\n${receipt.tail}\n\n${checksTable(current, branchHead)}${notice}`,
+      }
+    })
   }).catch(() => ({ deny: 'run_check failed inside the shipwright mod; no receipt was recorded, so DONE stays refused. Finish as PARTIAL if it keeps failing.' }))
 
   // Every other tool call: the guards, the terminal lock, and the watchdog.

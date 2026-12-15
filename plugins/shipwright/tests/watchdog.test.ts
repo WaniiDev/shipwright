@@ -744,6 +744,27 @@ describe('shipwright proportion', () => {
     await band.unmount()
   })
 
+  test('a resource queue releases after failure and keeps independent receipts', async ($, on) => {
+    mock.clock(on)
+    const w = world(on)
+    await begin($)
+    w.gate['first'] = 1
+    w.takes['first'] = 1
+    w.takes['second'] = 2
+    const sequence: number[] = []
+    w.wait = async ms => {
+      sequence.push(ms)
+      await Promise.resolve()
+      sequence.push(-ms)
+    }
+    const opts = { resource: 'local-cpu' }
+    const [a, b] = await Promise.all([check($, 'a', 'first', undefined, opts), check($, 'b', 'second', undefined, opts)])
+    expect(sequence).toEqual([1, -1, 2, -2])
+    expect(String(a.result)).toContain('FAIL')
+    expect(String(b.result)).toContain('PASS')
+    expect(String((await finish($, 'DONE')).deny)).toContain('check a exit 1')
+  })
+
   test('a check that timed out may be cut into parts, which then stand in for it', async ($, on) => {
     const clock = mock.clock(on)
     const w = world(on)
